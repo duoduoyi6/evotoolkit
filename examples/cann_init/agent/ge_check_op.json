@@ -1,0 +1,30 @@
+{
+    "graph_id": 0,
+    "op": [
+        {
+            "error_type": "infer_shape_error",
+            "input0": {
+                "data_type": "DT_FLOAT",
+                "layout": "ND",
+                "shape": [
+                    -1,
+                    -1,
+                    -1
+                ]
+            },
+            "name": "MaxPooling1dCustom1",
+            "output0": {
+                "data_type": "DT_FLOAT",
+                "layout": "ND",
+                "shape": [
+                    -1,
+                    -1,
+                    0
+                ]
+            },
+            "reason": "InferShapeFailed!",
+            "type": "MaxPooling1dCustom"
+        }
+    ],
+    "session_id": 0
+}

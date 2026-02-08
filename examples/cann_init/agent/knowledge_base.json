@@ -1,0 +1,233 @@
+[
+  {
+    "title": "算子注册接口完整性缺失 (Missing Operator Registration Interface Integrity)",
+    "feature": "运行时错误，伴随 'Can not find Node [OpName] custom infer_datatype func' 信息。错误日志明确指出因算子缺少类型推导函数而失败，并提示检查op_proto .so文件加载状态。通常在算子定义文件（如op_host.cpp）的GE命名空间中，仅定义了 `InferShape` 并使用 `SetInferShape` 注册，但缺失了 `InferDataType` 函数的定义及其注册 `SetInferDataType`。错误信息可能包含 'Please confirm whether the op_proto .so file has been loaded successfully, and that you have already developed the infer_datatype func or marked the T-derivation rules on the IR'。",
+    "reason": "在CANN 8.1架构中，自定义算子的完整注册需要同时提供形状推导（InferShape）和数据类型推导（InferDataType）两个函数。InferShape负责根据输入张量形状计算输出张量形状，InferDataType负责根据输入张量数据类型确定输出张量数据类型。编译系统在构建算子执行图时会调用这两个函数进行静态推导，如果缺少任一函数，运行时将无法正确构建算子节点，导致'No supported Ops kernel'或'infer_datatype func not found'错误。对于矩阵乘法等不改变数据类型的算子，InferDataType通常直接将输入类型传递给输出。",
+    "fix": "在op_host.cpp的ge命名空间中完整实现InferDataType函数并注册：1) 在InferShape函数之后添加InferDataType函数，函数签名必须为 `static ge::graphStatus InferDataType(gert::InferDataTypeContext* context)`；2) 在函数内部通过 `auto inputType = context->GetInputDataType(0)` 获取第一个输入的数据类型；3) 通过 `context->SetOutputDataType(0, inputType)` 设置输出的数据类型（对于不改变类型的算子如矩阵乘法，直接传递输入类型）；4) 函数返回 `ge::GRAPH_SUCCESS`；5) 在OpDef类的构造函数中，在SetInferShape之后添加 `this->SetInferDataType(ge::InferDataType)` 完成注册；6) 修改后必须重新编译op_proto .so文件以使更改生效。建议将InferDataType函数作为所有自定义算子的标准实现项。",
+    "type": "FIX_API"
+  },
+  {
+    "title": "LocalTensor类成员生命周期违例 (LocalTensor Class Member Lifetime Violation)",
+    "feature": "编译错误出现在CANN编译系统生成的临时kernel.cpp文件中（路径包含kernel_meta_XXX），报错'use of undeclared identifier'指向源代码中不存在的标识符（如'matmul'、'conv'等），同时伴随链接错误'cannot open xxx.o: No such file or directory'。源代码审查发现：1) LocalTensor被声明为类成员变量（如在class定义中声明`LocalTensor<float> minLocal;`）；2) 通过TBuf::Get<T>()在Init或其他方法中对类成员LocalTensor赋值；3) 该LocalTensor在多个成员函数间共享使用（如在Process中赋值，在Compute中使用）。典型场景：实现带有标量参数广播的算子（如Clamp、Clip、Threshold、ClampBroadcast），将min/max等标量对应的LocalTensor作为类成员以便复用。",
+    "reason": "Ascend C的LocalTensor设计遵循严格的生命周期管理规范，其生命周期与队列操作（EnQue/DeQue）绑定。将LocalTensor声明为类成员变量会破坏这种绑定关系，导致CANN编译系统在代码生成阶段进入异常路径。编译系统尝试为类成员LocalTensor生成持久化管理代码时，会错误地引入不相关的标识符（如matmul、conv等），这些标识符来自编译系统内部的代码模板，在正常流程中不会被暴露。同时，由于代码生成异常，中间目标文件可能未被正确创建，导致链接阶段报告文件不存在错误。这种问题在使用TBuf管理非队列循环缓冲区（如标量参数的广播缓冲区）时尤为常见，因为开发者容易误认为TBuf分配的LocalTensor可以像普通成员变量一样跨函数使用。",
+    "fix": "严格遵循LocalTensor作为函数局部变量的设计原则：1) 删除类成员变量中的LocalTensor声明；2) 在实际使用LocalTensor的函数中声明为局部变量，如`LocalTensor<float> minLocal = minBuf.Get<float>();`；3) 如需跨函数使用，通过函数参数传递引用，如`void Compute(int32_t progress, LocalTensor<float>& minLocal, LocalTensor<float>& maxLocal)`；4) TBuf本身可以作为类成员，但从TBuf获取的LocalTensor必须是局部变量；5) 对于需要在多个Compute迭代中复用的数据（如min/max标量），在Process函数开始时获取LocalTensor并在循环中传递给Compute函数。",
+    "type": "FIX_API"
+  },
+  {
+    "title": "Tiling头文件命名规范违例 (Tiling Header Naming Convention Violation)",
+    "feature": "编译错误伴随以下任一特征：1) `fatal error: xxx_tiling.h: No such file or directory` 头文件找不到错误；2) `The dtype size of input[0] of op XXX is 0` 表明编译系统无法正确解析算子类型信息；3) `'socSupportInfo0' was not declared in this scope` 表明自动生成的支持信息代码缺失；4) `IndexError: list index out of range` 在opbuild阶段出现，表明tiling数据结构未被正确识别；5) 代码中使用 `#include \"tiling.h\"` 或其他不符合CANN命名规范的tiling头文件名；6) 实际tiling头文件名与op_host.cpp中的#include语句不匹配（如文件名是tiling.h但include的是xxx_custom_tiling.h）；7) REGISTER_TILING_DATA_CLASS宏注册的算子名称与文件命名格式不对应。错误发生在op_host或op_kernel目录下的源文件编译阶段，或在opbuild ops阶段。",
+    "reason": "CANN编译系统对tiling头文件有严格的命名规范要求。编译系统通过算子名称自动推导tiling头文件路径，期望文件名为`{op_type_snake_case}_tiling.h`格式（如AveragePooling2dCustom对应average_pooling2d_custom_tiling.h）。当实际文件名不符合此规范时：1) 编译系统无法找到tiling数据定义，导致dtype size为0；2) 自动代码生成器无法正确生成socSupportInfo等支持信息变量；3) opbuild阶段解析tiling结构时因找不到定义而触发IndexError。文件名与#include语句不匹配是最常见的触发场景，开发者可能手动创建了tiling.h但在op_host.cpp中按规范写了#include \"xxx_custom_tiling.h\"。",
+    "fix": "严格遵循CANN tiling头文件命名规范：1) 将tiling头文件命名为`{算子名称小写下划线格式}_tiling.h`，如AveragePooling2dCustom对应`average_pooling2d_custom_tiling.h`；2) 确保op_host.cpp和op_kernel.cpp中的#include语句与实际文件名完全一致；3) 确保REGISTER_TILING_DATA_CLASS(OpName, TilingDataClass)中的OpName与算子类名完全匹配；4) 检查tiling头文件中的include guard命名是否与文件名对应（如`#ifndef AVERAGE_POOLING2D_CUSTOM_TILING_H`）；5) 在重命名文件后执行clean build确保编译缓存被清除。",
+    "type": "FIX_API"
+  },
+  {
+    "title": "Pybind接口实现规范与NPU框架适配 (Pybind Interface Implementation and NPU Framework Adaptation)",
+    "feature": "运行时错误 'incompatible function arguments'，伴随以下任一特征：1) 错误信息显示 'The following argument types are supported' 并列出函数签名，但实际调用参数数量不匹配；2) pybind_src.cpp 中的 PYBIND11_MODULE 定义未为可选参数设置默认值（如 stride、padding 等池化/卷积参数）；3) 测试代码调用时只传入必需参数，省略了可选参数；4) 使用 c10::optional<int64_t> 类型的参数配合 py::arg() = py::none() 绑定时，Python None 无法正确映射到 C++ optional 类型；5) 代码审计发现 Pybind 层按 NCHW 格式处理输入张量，但 Kernel 层按 NHWC 格式计算偏移，导致计算结果错误；6) 涉及图像处理算子（如 Conv2D、Pool2D、AveragePooling2D）的 Python 接口调用；7) Pybind编译失败或运行时报错，代码中直接使用了底层ACL API（如 `aclopExecuteV2`, `aclrtLaunchKernel`）；",
+    "reason": "1. 抽象层级错误：在 PyTorch NPU (Ascend) 扩展开发中，严禁在 pybind 层手动管理 ACL 资源（TensorDesc, Stream, Buffer）。这会破坏 PyTorch 的内存池和流管理机制，且构建系统通常不链接通用 ACL 库，导致编译失败。2. 接口过时：现代 CANN 算子开发应调用 `aclnn` 系列单算子接口，而非旧版 `aclop` 接口。3. 注册缺失：PyTorch 需要两步注册——`PYBIND11_MODULE` 负责 Python 前端调用，`TORCH_LIBRARY_IMPL` 负责后端 Dispatcher 分发（Autograd 支持），缺一不可。4. 参数绑定缺失：Pybind 默认不处理可选参数，需显式声明默认值。5. 数据格式问题（NCHW vs NHWC）则需要在 Pybind 层或 Kernel 层统一处理；6. Pybind 文件中EXEC_NPU_CMD的参数顺序必须和 op_host.cpp 中 Attr() 定义顺序一致；",
+    "fix": "完全重构 pybind_src.cpp：1) **移除底层代码**：删除所有 `acl*` 开头的函数调用（如 `aclrtCreateStream`, `aclopExecuteV2`）及手动 Buffer 转换代码。2) **使用框架宏**：引入 `#include \"pytorch_npu_helper.hpp\"`，使用 `EXEC_NPU_CMD(aclnn算子名, 输入..., 属性..., 输出...),输出 tensor 必须放在最后, 同时Pybind 文件中EXEC_NPU_CMD的参数顺序必须和 op_host.cpp 中 Attr() 定义顺序一致；;` 宏来调用算子，该宏自动处理 Stream 同步和内存与格式转换。3) **双重注册**：除 `PYBIND11_MODULE` 外，必须添加 `TORCH_LIBRARY_IMPL(库名, PrivateUse1, m)` 将算子注册到 PyTorch Dispatcher；4) 对于 padding 参数，默认值设为 0；5) 确保 C++ 实现函数能正确处理 optional 参数的 none 情况，确保正确处理 `c10::optional`；6) 如涉及数据格式转换，在 Pybind 层统一转换为 Kernel 期望的格式（如 NHWC），或在 Kernel 层正确处理输入格式；7) 修复后需验证 DataCopy 操作的边界对齐，确保 channels 非对齐时不会越界访问；",
+    "type": "FIX_API"
+  },
+  {
+    "title": "向量操作对齐要求 (Vector Operation Alignment Requirement)",
+    "feature": "运行时错误 507035，伴随 'MTE write address out of range' 或 'The write address of the MTE instruction is out of range'。常见于归约算子（Softmax、LayerNorm）的最后一个 tile 处理，特别是当 featureDim 不能被 tileCols 整除时。错误信息中包含 fixp_error、fsmId、tslot 等硬件级诊断参数。",
+    "reason": "Ascend C 的向量操作（ReduceMax、ReduceSum、Adds、Exp、Muls 等）和 DataCopy 指令对 count 参数有严格的对齐要求。当使用动态计算的 validLength（最后一个 tile 的实际有效长度）作为这些操作的 count 参数时，即使 validLength 是 8 的倍数，MTE（Memory Transfer Engine）仍可能在内部向上对齐实际传输长度，导致写入超出 Global Memory 边界。这是因为：1) 硬件层面的对齐粒度可能大于软件层面的最小单位；2) 最后一行的最后一个 tile 没有后续数据作为 buffer，越界写入直接触发硬件异常。",
+    "fix": "采用 'Padding 策略'：1) 所有向量操作统一使用 tileCols（已对齐到 64 或更高）作为 count 参数，而非动态的 validLength；2) 在 CopyIn 阶段用适当的填充值初始化整个 buffer（Pass1 用 -1e38f，Pass2/3 用 0.0f）；3) DataCopy 的 blockLen 使用 AlignTo8(validLength) 确保 32 字节对齐；4) Padding 值的选择确保不影响数学结果：极小值不影响 max，exp(极小值)≈0 不影响 sum。此策略将'精确处理'推迟到最终结果，中间计算全部使用对齐参数。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "归约算子三趟遍历分块实现 (Three-Pass Tiled Reduction Implementation)",
+    "feature": "归约类算子（Softmax、LayerNorm）在 featureDim 较大（超过 UB 容量）时需要实现分块处理。常见问题：1) 单遍遍历导致 UB 溢出；2) 分块后全局累加器（rowMax、rowSum）未正确维护；3) tilesPerRow > 1 时结果错误。",
+    "reason": "归约算子的数学特性要求：1) Softmax 必须先获取全局 max，再计算 exp-sum，最后归一化；2) 当 featureDim 超过单 tile 容量时，必须多次遍历同一行数据。传统的单遍遍历（Load→Compute→Store）无法满足这一要求。如果在第一趟遍历时就计算 exp，会因为缺乏全局 max 导致数值溢出或结果错误。",
+    "fix": "实现三趟遍历分块算法：**Pass 1 (Max)**: `for (tileIdx < tilesPerRow) { CopyIn(); ReduceMax(); }` → 获取全局 rowMax；**Pass 2 (ExpSum)**: `for (tileIdx < tilesPerRow) { CopyIn(); Exp(x - rowMax); ReduceSum(); }` → 获取全局 expSum；**Pass 3 (Normalize)**: `for (tileIdx < tilesPerRow) { CopyIn(); result = Exp(x - rowMax) / expSum; CopyOut(); }`。关键实现点：1) Host 端计算 tileCols（对齐）和 tilesPerRow（块数）；2) Kernel 端维护跨 tile 的全局累加器；3) 每次 CopyIn 前用 Duplicate 填充 buffer 确保 Padding 安全。",
+    "type": "FIX_KERNEL"
+  },
+  {
+    "title": "ReduceMax/ReduceSum 工作缓冲区独立性要求 (Reduce WorkBuffer Independence Requirement)",
+    "feature": "运行时错误 507035，伴随 'CCU instruction address check error' 和 'vector core exception'。错误信息包含 fixp_error0、fixp_error1、fsmId、tslot、subErrType 等硬件诊断参数。代码中存在 `ReduceSum(tmpLocal, workLocal, tmpLocal, computeLen)` 或类似的调用，其中 **dst 和 workBuffer 是同一个 LocalTensor**。",
+    "reason": "ReduceMax 和 ReduceSum 的 API 签名为 `Reduce*(dst, src, workBuffer, count)`，其中 **workBuffer 必须是独立的缓冲区，不能与 dst 相同**。这是因为：1) 归约操作在内部会多次读写 workBuffer 进行中间计算；2) 如果 workBuffer 与 dst 相同，中间结果会覆盖目标地址，导致数据损坏；3) CCU（Core Control Unit）会检测到这种内存访问模式的异常并触发 'instruction address check error'。常见的错误模式是：在 DataCopy 后复用了 workLocal 存储其他数据，导致没有独立的 workBuffer 可用。",
+    "fix": "为 ReduceSum 分配独立的工作缓冲区：1) 在 Kernel 类中增加新的 TBuf 成员：`AscendC::TBuf<AscendC::TPosition::VECCALC> reduceSumWorkBuf;`；2) 在 Init 函数中初始化：`pipe.InitBuffer(reduceSumWorkBuf, alignedFeatureDim * sizeof(float));`；3) 在 Compute 中获取独立的 workBuffer：`AscendC::LocalTensor<float> sumWorkLocal = reduceSumWorkBuf.Get<float>();`；4) 修改 ReduceSum 调用：`AscendC::ReduceSum(tmpLocal, workLocal, sumWorkLocal, computeLen);`。确保 ReduceMax 和 ReduceSum 各自有独立的 workBuffer。",
+    "type": "FIX_API"
+  },
+  {
+    "title": "CopyIn 前 Duplicate 预填充策略 (Pre-fill Buffer with Duplicate Before CopyIn)",
+    "feature": "归约算子（Softmax、LayerNorm）在处理非对齐的 featureDim 时结果错误，或在边界 tile 出现随机值污染。表现为：1) 最后一个 tile 的计算结果异常；2) Max 或 Sum 值包含了非法的 padding 区域数据；3) 当 featureDim 不是 8 的倍数时出现问题。",
+    "reason": "当 featureDim 不是对齐值（如 8 的倍数）时，CopyIn 只会从 GM 读取 featureDim 个有效元素，但 buffer 中 [featureDim, alignedFeatureDim) 区间的数据是**未初始化的随机值**。如果后续的 ReduceMax/ReduceSum 操作使用 alignedFeatureDim 作为 count 参数，这些随机值会参与计算，导致结果错误。",
+    "fix": "在每次 CopyIn 之前，使用 Duplicate 预填充整个 buffer 为安全值：**Pass 1 (Max 计算)**: `AscendC::Duplicate(xLocal, -3.4e38f, alignedFeatureDim);` 使用极小值，确保 padding 区域不会影响 Max 结果；**Pass 2/3 (Exp-Sum 和 Normalize)**: `AscendC::Duplicate(xLocal, 0.0f, alignedFeatureDim);` 使用 0，因为 exp(-inf)≈0 不影响 Sum。完整流程：`Duplicate(xLocal, safeValue, alignedLen); → DataCopy(xLocal, gmPtr, copyLen); → EnQue(xLocal);`",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "UB 容量安全计算与余量策略 (UB Capacity Safety Calculation with Margin)",
+    "feature": "运行时错误 507035，伴随 'CCU instruction address check error' 或 'ub address out of bounds'。代码中 UB 使用量计算看似正好不超过 192KB，但仍然触发越界错误。典型场景：多个队列和缓冲区的总大小刚好等于或接近 192KB 上限（如 7×alignedFeatureDim×4 bytes ≈ 192KB）。",
+    "reason": "Ascend 910B 的 UB 容量上限为 192KB，但**不应使用到临界值**。原因包括：1) 编译器可能插入额外的对齐填充；2) 某些 API 内部需要临时空间；3) 流水线调度可能有额外开销。当 UB 使用量达到临界值时，任何微小的额外开销都会导致溢出。**Softmax 典型问题**：7 个 buffer（inQueueX×2 + outQueueY×2 + workBuf + tmpBuf + reduceSumWorkBuf）× alignedFeatureDim × 4 bytes，当 featureDim > 6000 时超过 192KB。",
+    "fix": "采用 '128KB 安全上限' 策略，预留 64KB 余量：1) Host 端计算 tileLength 时，确保 `总UB使用量 <= 128KB`；2) UB 使用量计算公式：`UB = 队列数 × 缓冲深度 × tileLength × sizeof(T) + 工作缓冲区大小`；3) 具体实现：`uint32_t maxTileLength = 4096;` 或根据公式反推；4) 对于 Softmax，若需支持大 featureDim，应实现三趟遍历算法而非增大单 tile 容量。",
+    "type": "FIX_TILING_LOGIC"
+  },
+  {
+    "title": "Host-Kernel Tiling 参数联动修复 (Host-Kernel Tiling Parameter Coordination)",
+    "feature": "归约算子在处理大 featureDim（如 >6000）时触发 UB 溢出或结果错误。Host 端和 Kernel 端的 tiling 参数不匹配。需要 Host 计算 tileLength/tilesPerRow，Kernel 实现三趟遍历。",
+    "reason": "归约算子需要 Host-Kernel 联动实现特征轴分块：1) Host 负责计算安全的 tileLength 和 tilesPerRow；2) Kernel 负责根据参数实现三趟遍历。两端不协调会导致 UB 溢出或结果错误。",
+    "fix": "确保 Host-Kernel 参数完全对齐：**tiling.h**：添加 `TILING_DATA_FIELD_DEF(uint32_t, tileLength); TILING_DATA_FIELD_DEF(uint32_t, tilesPerRow);`。**Host 端**：`uint32_t maxTileLength = 4096; uint32_t tileLength = (alignedFeatureDim <= maxTileLength) ? alignedFeatureDim : maxTileLength; uint32_t tilesPerRow = (alignedFeatureDim + tileLength - 1) / tileLength;`。**Kernel 端**：`if (tilesPerRow == 1) { SinglePassProcess(); } else { ThreePassProcess(); }`",
+    "type": "FIX_JOINT"
+  },
+  {
+    "title": "DataCopy 精确长度与对齐长度混用 (DataCopy Precise vs Aligned Length Confusion)",
+    "feature": "运行时错误 507035 或结果数据污染。表现为：1) 非最后 tile 正常，最后 tile 出错；2) 错误信息包含 'write address out of range'；3) 多核并行时多个 core 同时报错。代码中存在 `DataCopy(dst, src, validLength)` 且 validLength 是动态计算的非对齐值。",
+    "reason": "DataCopy 指令的 blockLen 参数在底层会被 MTE 引擎处理。当指定的长度不满足硬件对齐要求（通常为 32 字节 = 8 个 float）时，MTE 可能执行以下行为之一：1) 向上对齐实际传输长度，导致写入超出目标边界；2) 向下截断，导致数据不完整；3) 直接报错。不同场景下行为可能不同，但都会导致问题。",
+    "fix": "区分 CopyIn 和 CopyOut 的对齐策略：**CopyIn**: 使用 `AlignTo8(validLength)` 或直接使用 `tileCols`，因为 buffer 已预分配足够空间且已填充安全值，读取略多不影响结果；**CopyOut**: 计算 `copyLen = AlignTo8(validLength)`，但需确保 `globalOffset + copyLen <= totalGMSize`，对于最后一行最后一个 tile 可能需要特殊处理（使用 validLength 但接受可能的性能损失，或确保 GM 分配了额外的 padding 空间）。通用辅助函数：`uint32_t AlignTo8(uint32_t v) { return ((v + 7) / 8) * 8; }`",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "507035 错误诊断决策树 (507035 Error Diagnostic Decision Tree)",
+    "feature": "运行时错误码 507035，伴随 'vector core exception'、'aivec error exception' 等描述。这是 Ascend 运行时的通用向量核异常码，需要通过子错误信息进一步定位。",
+    "reason": "507035 是一个聚合错误码，涵盖多种向量核异常。需要解析 extend info 中的具体错误类型：1) `MTE write address out of range` → DataCopy 越界；2) `MTE illegal config` → 参数不满足硬件约束；3) `Vector core timeout` → 死循环或资源死锁；4) `MPU address invalid` → 队列操作不平衡导致内存访问违规。",
+    "fix": "**诊断决策树**：Step 1: 检查 extend info 中的 errorStr。Step 2: 根据子类型定位：(A) 'CCU instruction address check error' → **首先检查 ReduceMax/ReduceSum 的 workBuffer 是否与 dst 相同**，其次检查 UB 总容量是否超过 128KB 安全上限；(B) 'write address out of range' → 检查 DataCopy 的 blockLen 是否对齐，检查最后一个 tile 的边界计算；(C) 'illegal config' → 检查向量操作的参数是否满足对齐要求；(D) 'timeout' → 检查循环条件和资源同步；(E) 'MPU invalid' → 检查 EnQue/DeQue 配对。Step 3: 针对性修复。**常见修复优先级**：1) 向量操作 count 参数改用对齐的 tileCols；2) DataCopy blockLen 使用 AlignTo8()；3) 检查队列操作平衡。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "归约维保序切分 (Reduction Dimension Tiling)",
+    "feature": "涉及 Reduce 类算子 (Softmax, LayerNorm, ReduceSum)，输出形状小于输入形状，或者计算逻辑依赖整行/整列数据。",
+    "reason": "归约操作（如求和、求最大值）具有数据依赖性。默认的线性 Tiling (Default Tiling) 往往只根据数据量平均切分，极易将需要归约的同一行数据切分到不同的 AI Core 上，导致无法计算正确的全局结果（Logic Error），或者需要极其复杂的跨核通信。",
+    "fix": "采用'归约维完整性'策略：1) 在 Host Tiling 阶段，优先对'非归约维度'（如 Batch 维度）进行多核切分；2) 确保分给每个 Core 的数据包含完整的归约维度（整行）；3) 如果归约维度过大超过 UB，需使用分块归约算法（BlockReduce），但仍需保证该行数据在单核内处理。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "数据搬运未对齐 (Data Copy Misalignment)",
+    "feature": "运行时错误，数据结果错位，或 DataCopy 性能极低。涉及非连续切片搬运。",
+    "reason": "Ascend C 的 DataCopy 指令通常要求地址和长度遵循 32 字节对齐（Block Aligned）。如果 Tiling 切分出的 tile_length 对应的字节数不是 32 的倍数，直接搬运会导致未定义的行为或硬件异常。",
+    "fix": "确保 Tiling 参数对齐：1) 使用 `AlignUp(size, 32)` 对 buffer 大小进行向上取整；2) 在切分数据时，尽量保证分块大小是 `BLOCK_SIZE` (32 Byte) 的整数倍；3) 如果必须处理非对齐尾块，使用专门的 DataCopyPad 或逐元素处理模式。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "归约轴切分破坏 (Reduction Axis Broken)",
+    "feature": "涉及 Softmax, LayerNorm, ReduceSum 等归约算子。无编译错误，无显存溢出，但运行结果比对失败 (Compare failed)，且误差巨大 (如 Max Diff 接近 1.0)。",
+    "reason": "Host 端 Tiling 策略采用了默认的线性切分，将需要归约的轴（如最后一维）切断分给了不同的核或 Tile。导致 Kernel 只能计算局部 Max/Sum，无法获取全局结果。",
+    "fix": "**[围魏救赵] 修改 Host Tiling 代码**。不要使用 `SetTotalLength` 平均切分。必须采用 'Keep-Axis' 策略：确保每次搬运的 `tileLength` 是归约轴长度 (W) 的整数倍，保证单次计算包含完整的一行数据。",
+    "type": "FIX_TILING_LOGIC"
+  },
+  {
+    "title": "超大归约维显存墙 (Large Reduction Dimension Memory Wall)",
+    "feature": "涉及 Softmax, LayerNorm, ReduceSum 等归约算子。出现以下任一情况：1) Host Tiling 报错 `do tiling failed, ret is -1`，且日志提示 `UB_MEMORY_USAGE` 超过 `UB_CAPACITY_LIMIT`；2) `featureDim` 较大（如 > 4000 float），即使 `rowsPerCore=1` 仍报 `vector core exception`；3) Host 强制钳位 `featureDim` 后导致运行结果错误 (Max Diff 很大)。",
+    "reason": "物理死结。算子逻辑要求一次性处理整行（以计算全局 Max/Sum），但单行数据量超过 UB 物理限制 (192KB)。此时 Tiling 阶段的任何调整（包括 rowsPerCore=1 或 钳位）都无法解决物理容量不足的问题。必须通过算法重构来打破内存墙。",
+    "fix": "**必须选择 _fix_kernel**。Host Tiling 报错是因为物理限制，不要试图修改 Tiling 代码去绕过检查（这会导致运行时崩溃或结果错误）。唯一解决方案是**重写 Kernel 算法**，实现'特征轴内部分块 (Inner-Feature Tiling)'：1. 放弃'一次加载整行'的逻辑；2. 改为分块加载数据 (Tiling along feature axis)；3. 使用 BlockReduce 算法在 Kernel 内部维护全局累加器。",
+    "type": "FIX_KERNEL"
+  },
+  {
+    "title": "标量/广播参数传递错误 (Scalar/Broadcast Mismatch)",
+    "feature": "结果全 0 或结果与预期呈现线性倍数差异。涉及标量输入或广播操作。",
+    "reason": "Host 端 Tiling 在传递标量或 Shape 时出现偏差，或者 TilingData 结构体未正确对齐，导致 Kernel 读到了错误的维度参数。",
+    "fix": "**检查 Host Tiling 结构体定义与赋值**。确保 Host 传下去的 shape/len 与 Kernel 预期的单位一致（是元素个数还是字节数？）。",
+    "type": "FIX_TILING_LOGIC"
+  },
+  {
+    "title": "Host-Kernel Tiling 逻辑脱节 (Pseudo-Tiling / Logic Mismatch)",
+    "feature": "代码审计发现 Host Tiling 计算了 `tile_size`、`tile_num`、`block_size` 等切分参数并试图传递，但 Kernel 代码中存在以下任一情况：1) 完全未引用这些 Tiling 参数，而是直接使用原始的完整 Shape (如 `featureDim`)；2) 在 Init() 或其他初始化方法中重新计算切分参数（如 `blockLength = total_elements / GetBlockNum()`），完全忽略 Host 传递的参数值。运行时可能表现为：无编译错误，但结果比对失败（Compare failed），误差可能较大（如 max_diff: 0.730280），或结果只计算了局部数据，或者 UB 溢出（因为 Kernel 实际上没按 Host 预期切分），或内存访问模式错误导致数据错位。",
+    "reason": "Ascend C 算子开发采用 Host-Device 协同架构：Host 端（CPU）负责全局资源规划，根据硬件约束（核数、UB容量）计算最优切分策略（block_size、tile_num等），并通过 TilingData 结构传递给 Device 端；Device 端（AI Core）应严格遵循 Host 的资源分配决策执行计算。当 Kernel 在 Init() 或其他阶段独立重算切分参数时，会导致：1) Host 认为每个核处理 N 个元素，但 Kernel 实际按 M 个元素分配工作（N ≠ M）；2) SetGlobalBuffer 的偏移计算、循环边界、tileNum 等逻辑基于错误的切分假设；3) 内存访问越界或数据覆盖，最终导致计算结果错误。这是典型的'伪切分'（Pseudo-Tiling）问题：表面上实现了切分逻辑，但 Host-Kernel 两端的切分假设不一致，破坏了协同计算的正确性。",
+    "fix": "修复策略：确保 Kernel 端完全尊重 Host 端的切分决策，不进行独立的重新计算。具体步骤：1) **删除重算逻辑**：在 Kernel 的 Init() 方法中，删除所有对 blockLength、tileNum 等切分参数的重新计算代码（如 `blockLength = total_elements / GetBlockNum()`）；2) **使用 Host 参数**：改为直接使用 TilingData 中 Host 传递的 block_size 参数，或基于该参数进行合理的局部调整（如对齐、边界处理）；3) **统一偏移计算**：修正 SetGlobalBuffer 调用中的偏移计算，确保使用与 Host 一致的 block_size 进行地址偏移（如 `xGm.SetGlobalBuffer(input + GetBlockIdx() * block_size)`）；4) **同步循环逻辑**：确保 tileNum、GetCurrentTileLength 等方法的计算与新的 blockLength 保持一致，避免循环边界错误；5) **验证一致性**：在开发阶段，可在 Kernel 中添加断言验证 Host 传递的参数与 Kernel 预期是否一致（仅用于调试，生产代码应移除）。核心原则：Kernel 是 Host 切分策略的执行者，而非决策者。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "Host/Device 边界隔离违例 (Host-Device Boundary Violation)",
+    "feature": "报错含 `reference to [host] function`, `undeclared identifier` (针对宏), `GetTilingData` 相关错误, `unknown type name` (针对ACL API类型如aclnnStatus、aclTensor、aclOpExecutor、aclrtStream等)，或宏展开时引入 host 侧依赖（如 GET_TILING_DATA, get_block_num 等）",
+    "reason": "Ascend C内核运行在AI Core (Device侧)，只能访问设备内存和Ascend C API。Host侧的ACL API、标准库函数、宏定义等运行在CPU上，两者属于不同的编译和执行环境。在标记为__aicore__的Device侧代码中引用Host侧符号会导致编译器无法解析，因为Device侧编译环境不包含Host侧的头文件和符号表。",
+    "fix": "严格分离Host/Device代码：1) Ascend C内核文件只包含纯Device侧实现，使用AscendC命名空间的API；2) ACL适配层、Host侧逻辑放在独立的.cpp文件中；3) 避免在内核中使用GET_TILING_DATA等Host侧宏，改用直接的tiling参数传递；4) 使用原生指针类型而非Host侧的智能指针或容器类型。",
+    "type": "HOST_DEVICE_BOUNDARY"
+  },
+  {
+    "title": "头文件污染 (Header Poisoning)",
+    "feature": "编译错误涉及以下任一特征：1) 错误信息包含 `/usr/include/c++` 路径；2) 使用 `std::` 命名空间的标准库函数（如 std::min、std::max、std::sort、std::swap、std::abs 等算法函数）；3) 使用标准库常量（如 INFINITY、NAN、M_PI 等数学常量）；4) 使用标准库类型或智能指针（如 shared_ptr、unique_ptr）；5) 使用编译器特定属性（如 noinline）；6) 涉及自动生成的 `_tiling.h` 头文件。典型错误信息包括：'no member named 'min' in namespace 'std''、'no member named 'max' in namespace 'std''、'use of undeclared identifier 'INFINITY''、'use of undeclared identifier 'NAN'' 等。错误通常出现在 op_kernel 目录下的 Device 侧代码中，常见于 tileLength 计算、循环边界计算、currentTileLength 计算等场景。",
+    "reason": "Ascend C 的 AI Core 运行环境是一个受限的嵌入式执行环境，不支持标准 C++ 库（STL）。Device 侧代码（标记为 `__global__ __aicore__` 的 kernel 函数及其调用链）在编译时会被交叉编译到 AI Core 指令集，该环境没有链接 libstdc++，因此所有 `std::` 命名空间的符号在链接阶段无法解析。标准库函数（如 std::min/max）、常量（如 INFINITY/NAN）、容器和智能指针都属于 Host 侧 CPU 环境的抽象，在 AI Core 的向量化计算模型中没有对应实现。编译器在符号解析阶段会报告 'no member named' 或 'undeclared identifier' 错误。",
+    "fix": "**通用原则**：Device 侧代码必须完全避免 STL 依赖，使用 C 语言原生语法或 AscendC 提供的 API 替代。**具体替换策略**：1) **std::min/max 替换**：使用三元运算符 `(a < b) ? a : b` 替代 `std::min(a, b)`，使用 `(a > b) ? a : b` 替代 `std::max(a, b)`，适用于 tileLength 计算、循环边界钳位等场景（如 `uint32_t tileLength = (totalLength < TILE_SIZE) ? totalLength : TILE_SIZE`）；2) **数学常量替换**：使用字面量或宏定义替代（如用 `1.0f / 0.0f` 替代 INFINITY，用 `0.0f / 0.0f` 替代 NAN，用 `3.14159265358979323846f` 替代 M_PI）；3) **算法函数替换**：使用手写循环或 AscendC 向量 API 替代 std::sort/swap 等；4) **容器替换**：使用固定大小数组或 LocalTensor 替代 std::vector；5) **智能指针替换**：使用原始指针配合显式内存管理。所有替换必须在 op_kernel 目录下的 .cpp 文件中完成，确保 Device 侧代码的纯净性。",
+    "type": "REMOVE_HEADER"
+  },
+  {
+    "title": "类型定义冲突 (Type Redefinition)",
+    "feature": "编译错误含以下任一特征：1) `error: redefinition of 'StructName'`、`previous definition is here`，特别是涉及TilingData结构体名（如SwishCustomTilingData、SoftsignCustomTilingData、SoftplusCustomTilingData、SoftmaxCustomTilingData等）；2) `declaration does not declare anything [-fpermissive]` 发生在自定义tiling头文件中，包括在BEGIN_TILING_DATA_DEF/END_TILING_DATA_DEF宏后添加冗余修饰符（如`END_TILING_DATA_DEF __attribute__((packed));`）；3) `casting '__gm__ uint8_t *' (aka '__gm__ unsigned char *') to type 'CustomStruct *' is not allowed in aicore function`；4) API命名错误如 `no member named 'GetBlockDim' in namespace 'AscendC'`（应为GetBlockNum）；5) `Kernel Compilation Error: OpType XXX Kernel File /path/to/xxx.cpp!` 配合结构体重定义错误。常伴随GET_TILING_DATA宏使用，因为手动TilingData定义通常与该宏配套使用。典型场景：在op_kernel源文件或tiling头文件中手动定义了与编译系统自动生成的TilingData同名结构体，或在框架宏后添加冗余属性修饰符，且在 `__global__ __aicore__` kernel函数中尝试将GM地址强转为该自定义结构体指针类型，或使用GET_TILING_DATA宏进行数据提取。编译时会出现 `Kernel Compilation Error` 并指向具体的cpp或h文件。错误常成对或连锁出现：结构体重定义/声明异常 → 类型转换违例 → 宏展开失败。",
+    "reason": "CANN 8.1编译系统基于tiling.h中的TILING_DATA_DEF宏定义自动生成TilingData结构体及相关序列化代码，这是Host-Device数据传递的标准机制。当开发者在op_kernel源文件中手动定义同名结构体时，违反了C++ ODR（One Definition Rule），导致符号重定义冲突。AI Core编译器的类型安全检查机制会拒绝这种冲突。此外，GET_TILING_DATA宏依赖编译系统生成的类型元数据，手动定义会破坏宏展开的类型一致性。架构设计要求：Tiling数据结构由框架统一管理，Kernel侧应通过原始指针访问，保持Device代码的纯粹性和可移植性。",
+    "fix": "【标准修复流程】1) **删除手动定义**：移除op_kernel源文件（通常在第8行附近）或自定义tiling头文件中手动定义的TilingData结构体，包括任何BEGIN_TILING_DATA_DEF/END_TILING_DATA_DEF宏后的冗余修饰符；2) **修改函数签名**：将Kernel类的Init方法的tiling参数类型改为`GM_ADDR`（通用GM地址类型）；3) **使用原始指针访问**：在Init方法内部，将tiling强转为`__gm__ uint32_t* tilingPtr`，然后通过数组索引访问各字段（例如：`uint32_t batchSize = tilingPtr[0]; uint32_t featureDim = tilingPtr[1];`，索引顺序对应tiling.h中TILING_DATA_DEF的字段声明顺序）；4) **移除宏调用**：删除kernel函数中的`GET_TILING_DATA`宏调用，改为直接传递tiling的GM_ADDR给op.Init方法；5) **验证字段顺序**：确保数组索引顺序与tiling.h中定义的字段顺序严格一致。【架构原则】Device侧代码应避免依赖Host侧类型系统，使用原始指针+偏移量的方式访问Tiling数据，确保编译隔离和类型安全。",
+    "type": "USE_RAW_POINTER"
+  },
+  {
+    "title": "标量广播失败 (Scalar Broadcasting Failure)",
+    "feature": "报错 `no matching function for call to 'Add(..., float)'`、`no matching function for call to 'Duplicate'` 或其他AscendC向量操作函数的参数类型不匹配。典型场景包括：二元运算参数类型错误，Duplicate函数使用MASK常量代替元素数量参数，或其他标量广播操作的参数格式错误。",
+    "reason": "AscendC的向量指令在AI Core上执行时对参数类型和格式有严格要求。标量广播操作（如Add、Duplicate等）需要精确的参数匹配：Duplicate函数的第三个参数必须是要填充的元素数量（整数），而不能是MASK数组；二元运算需要兼容的张量类型。参数格式错误会导致编译器无法找到匹配的函数重载。",
+    "fix": "检查并修正AscendC向量操作函数的参数类型和格式。对于Duplicate函数，确保第三个参数是元素数量（如featureDim变量）而非MASK常量；对于二元运算，确保操作数类型兼容。遵循AscendC API文档中的参数规范，使用正确的数据类型进行标量广播操作。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "流水线依赖断裂 (Pipeline Hazard / Race Condition)",
+    "feature": "无报错但结果全 0，结果随机错误，或 `aclError:507014` 或 `AclrtSynchronizeDeviceWithTimeout`。",
+    "reason": "复杂算子公式中，如果数据的 `生产(Compute)` 和 `消费(Compute/CopyOut)` 之间缺乏同步，或者 MTE/Vector 任务队列的 `EnQue`/`DeQue` 不配对，会导致读到旧数据或死锁。或者使用基础API手动进行同步时没有处理好SetFlag/WaitFlag配对使用问题，导致核异常。",
+    "fix": "**同步审查**。1. 检查每一条 `DeQue` 之后是否紧跟了依赖该数据的指令。2. 检查多步计算之间是否需要 `PipeBarrier` (通常同一个 Queue 内不需要，但跨 Queue 需要)。3. 确保 Buffer 依赖链完整。4. 确保SetFlag/WaitFlag正确配对使用。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "地址空间修饰符缺失 (Address Space Qualifier Missing)",
+    "feature": "`reinterpret_cast` 报错，提示无法从 `__gm__` 转换到无修饰符指针。",
+    "reason": "Ascend C 区分 `__gm__` (Global Memory) 和 `__ub__` (Unified Buffer)。C++ 标准转换会丢弃这些属性，被编译器拦截。",
+    "fix": "**显式修饰**。转换目标必须包含 `__gm__`。例: `reinterpret_cast<__gm__ float*>(ptr)`。",
+    "type": "FIX_POINTER_CAST"
+  },
+  {
+    "title": "Kernel函数初始化语法违例 (Kernel Function Initialization Syntax Violation)",
+    "feature": "报错含 `illegal initializer (only variables can be initialized)`，结合GM指针数组索引操作（如tilingPtr[0]），发生在__global__ __aicore__ kernel函数体内的变量声明初始化。编译器拒绝在kernel函数作用域内直接通过GM地址解引用进行变量初始化。",
+    "reason": "Device侧编译器对kernel函数(__global__ __aicore__)施加严格的语法约束：GM地址空间的指针解引用操作不能直接用于变量初始化表达式。这是因为kernel函数运行在AI Core上，编译器需要确保所有GM访问都通过受控的API路径，而不是在函数顶层作用域进行裸指针操作。即使使用了正确的__gm__类型转换，在kernel函数体直接进行数组索引初始化仍违反编译器的语法规则。",
+    "fix": "将所有GM指针解引用操作从kernel函数体移入Kernel类的成员方法内：1)修改Kernel类的Init函数签名，添加GM_ADDR类型的tiling参数；2)在Init方法内部进行__gm__ uint32_t*强转和数组索引读取；3)kernel函数体中删除tiling解析代码，改为直接调用op.Init(x, output, tiling)传递GM地址。这样确保GM访问在类方法作用域内执行，符合编译器要求。",
+    "type": "FIX_SYNTAX"
+  },
+  {
+    "title": "API 版本兼容性 (API Version Compatibility)",
+    "feature": "编译错误含 `no member named 'MethodName'`、`no matching function`、`use of undeclared identifier` 或 `cannot convert` 类型转换错误，涉及以下任一场景：1) **Host侧**：gert命名空间类（如gert::TilingContext、gert::Tensor、gert::Shape、gert::StorageShape、gert::TilingData等）的方法不存在或返回类型变更，典型错误包括：`'class gert::TilingContext' has no member named 'SetWorkspaceSize'`、`'class gert::TilingData' has no member named 'SaveToBuffer'`、`no matching function for call to 'gert::Tensor::GetData() const'`、`cannot convert 'const gert::StorageShape*' to 'const gert::Shape*' in initialization`（GetInputShape返回类型变更），错误通常出现在op_host目录下的Tiling函数实现中；2) **Device侧**：AscendC命名空间的API名称错误或参数格式错误，典型错误包括：`no member named 'Maximum' in namespace 'AscendC'`（应为Max）、`no member named 'GetBlockDim' in namespace 'AscendC'`（应为GetBlockNum）、`no member named 'Rec' in namespace 'AscendC'`（应为Reciprocal）、`no member named 'GetMin' in namespace 'AscendC'`（不存在的工具函数，应使用标准C++语法如三元运算符 `(a < b) ? a : b`）、`no matching function for call to 'Max'` 配合 `assigning to 'float' from incompatible type 'void'`（AscendC::Max 是张量向量操作，不能用于标量比较，应使用三元运算符 `(a > b) ? a : b`）、`use of undeclared identifier 'MASK'`（在ReduceMax、ReduceSum、ReduceMean等归约操作中错误使用MASK常量代替具体元素数量参数）、`no matching function for call to 'ReduceSum'`或`no matching function for call to 'ReduceMax'`（归约函数参数数量或格式错误）、`no matching function for call to 'Relu'`（激活函数参数格式错误，如传递shape数组和nullptr而非元素数量）、`use of undeclared identifier 'tiling_data'`（GET_TILING_DATA宏生成的变量名是'tilingData'而非'tiling_data'），错误通常出现在op_kernel目录下的Kernel函数实现中。",
+    "reason": "AscendC 是专为 AI Core 向量/张量计算设计的 API 集合，其函数（如 Max、Min、Add、Mul 等）均为向量操作，作用于 LocalTensor 而非标量。AscendC 命名空间不提供标量数学函数，这是架构设计决策：AI Core 的 SIMD 单元针对批量数据优化，标量操作应使用原生 C/C++ 语法。常见误用模式：1) 将 AscendC::Max 当作 std::max 使用进行标量比较；2) 将 AscendC::Min 当作 std::min 使用；3) 期望 AscendC 提供 GetMin/GetMax 等标量工具函数。这些误用会导致 'no matching function' 错误（因为参数类型不匹配）和 'assigning to float from void' 错误（因为向量操作返回 void 而非标量值）。",
+    "fix": "**标量操作必须使用原生 C/C++ 语法**：1) 标量比较取最大值：使用 `(a > b) ? a : b` 替代 `AscendC::Max(a, b)`；2) 标量比较取最小值：使用 `(a < b) ? a : b` 替代 `AscendC::Min(a, b)`；3) 标量绝对值：使用 `(x >= 0) ? x : -x`；4) 标量数学函数（如 exp、log）：在 Device 侧不可用，需通过向量化方式处理或预计算。**向量操作使用 AscendC API**：AscendC::Max/Min/Add/Mul 等函数用于 LocalTensor 之间的逐元素操作。**区分场景**：累加器更新（如 `rowMax = max(rowMax, tileMax)`）是标量操作，用三元运算符；批量数据处理（如对整个 tile 求最大值）是向量操作，用 AscendC::ReduceMax。",
+    "type": "FIX_API"
+  },
+  {
+    "title": "LocalTensor构造方法违例 (LocalTensor Construction Method Violation)",
+    "feature": "编译错误含 `no matching constructor for initialization of 'LocalTensor<float>'` 或 `no matching constructor for initialization of 'AscendC::LocalTensor'`，尝试直接用大小参数构造LocalTensor（如 `LocalTensor<float> tensor(size)` 或 `LocalTensor<float> temp1_local(current_size)`），或其他不支持的LocalTensor构造方式。典型场景：在 `__global__ __aicore__` kernel函数中直接声明并初始化LocalTensor变量，而非通过队列分配机制。错误通常连续出现在多行临时张量声明处（如第76-81行的6个临时张量）。",
+    "reason": "Ascend C采用队列式内存管理模型，AI Core的UB（Unified Buffer）内存资源必须通过流水线队列机制进行分配和释放，以实现数据搬运、计算和回写的流水线并行。LocalTensor作为UB内存的抽象，其生命周期必须与队列操作绑定（AllocTensor/FreeTensor），编译器无法为直接构造的LocalTensor生成正确的内存分配代码。直接构造违反了Ascend C的内存管理架构约束，会导致编译器找不到匹配的构造函数。",
+    "fix": "将所有直接构造的LocalTensor改为队列分配方式：1) 删除形如 `LocalTensor<float> temp1_local(current_size)` 的直接构造代码；2) 改用队列分配API：`auto temp1_local = inQue.AllocTensor<float>()` 或创建专门的临时张量队列（如 `TQue<QuePosition::VECIN, 6> tempQue;`）进行分配；3) 确保每个AllocTensor都有对应的FreeTensor调用，维持队列操作平衡（EnQue/DeQue数量匹配）；4) 重新设计计算流程以适配队列式内存管理，可能需要复用已分配的tensor空间来减少临时张量数量，或调整流水线阶段划分以优化内存使用。",
+    "type": "FIX_API"
+  },
+  {
+    "title": "队列操作不平衡 (Queue Operation Imbalance)",
+    "feature": "运行时错误码507034或507035配合`vector core exception`和`aivec error exception`，明确提示`MPU address access invalid`（MPU地址访问无效）或`Vector core execution timed out`，伴随`AclrtSynchronizeDeviceWithTimeout`失败。错误根源包括两种模式：1) 流水线各阶段EnQue/DeQue操作数量不匹配，如CopyIn阶段EnQue一次但Compute阶段DeQue两次，导致队列下溢和访问无效内存地址；2) 队列用途违例，如从outQue分配临时tensor进行中间计算，违反队列设计原则（outQue应仅用于输出数据），导致队列管理混乱和流水线死锁。典型场景：在Compute函数中对同一队列进行多次DeQue操作获取不同用途的数据，或使用输出队列进行临时存储分配。",
+    "reason": "Ascend C流水线架构基于严格的队列管理机制，每个队列都有明确的用途和生命周期。inQue用于输入数据缓存，outQue用于输出数据缓存，workQue用于中间计算。违反队列设计原则会破坏流水线的数据流平衡：1) EnQue/DeQue数量不匹配会导致队列状态异常，访问无效内存地址；2) 队列用途违例会导致数据流混乱，同一队列承担多重职责时无法保证操作的原子性和一致性。Vector core依赖精确的内存访问模式，队列操作不平衡会触发硬件保护机制，最终表现为core timeout或trap error。",
+    "fix": "严格遵循队列设计原则和操作平衡：1) 确保每个流水线阶段的EnQue/DeQue操作严格配对，CopyIn阶段EnQue多少次，Compute阶段就DeQue多少次；2) 遵循队列用途分离，inQue仅用于输入数据，outQue仅用于输出数据，不得用于临时存储；3) 临时tensor应通过独立的LocalTensor声明或复用现有tensor进行就地计算，避免从输出队列分配；4) 重构计算逻辑以减少临时tensor需求，如通过就地修改input_local或output_local来优化内存使用；5) 在复杂计算场景中，考虑使用workQue进行中间结果缓存，但同样需要保证操作平衡。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "多通道对齐切分 (Multi-Channel Alignment Tiling)",
+    "feature": "涉及图像处理 (Conv2D, Pool2D) 或 NHWC 格式张量，且 Channel 维度较深。报错可能表现为性能低下或计算结果错位。",
+    "reason": "在处理 NHWC 格式数据时，Channel 维度在内存中是连续的。如果仅对 Channel 进行切分而忽略空间维度，或者随意切分空间维度导致 Channel 数据断裂，会破坏内存访问的连续性，导致 MTE (Memory Transfer Engine) 搬运效率低下，且无法充分利用向量指令的并发能力。",
+    "fix": "采用'空间切分 + 通道全载'策略：1) 将 Channel 维度视为一个整体单元，不进行切分（除非 Channel 极大超过 UB）；2) 在 Width/Height 维度进行 Tiling；3) UB 缓冲区大小设为 `tile_spatial * channels`，确保一次搬运包含完整的 Channel 数据。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "UB 缓冲区复用 (UB Buffer Reuse Strategy)",
+    "feature": "运行时错误 507035，伴随以下任一特征：1) 'VEC instruction error: the ub address out of bounds' 或 'ub address out of bounds'；2) 'MTE write address out of range'；3) 'vector core exception' 配合 UB 相关错误；4) Element-wise 算子包含长计算链（如 Sigmoid, GELU, Swish, SiLU）且报 UB 显存溢出（EZ9999 / vector core exception）；5) 多个队列使用相同的 TPosition 位置（如多个队列都使用 VECIN）；6) UB 内存使用率接近或达到 192KB 上限（如 3个队列×2缓冲×32KB = 192KB）没有安全余量；7) 中间计算结果队列（tmpQueue）错误使用 VECIN 位置而非 VECCALC 位置；8) tileLength 设置过大导致 UB 容量临界（如 tileLength=8192 导致刚好用满 192KB）；9) lastTileLength 或 currentTileLength 未进行对齐处理，DataCopy 使用非对齐长度导致 MTE 越界访问；10) 错误信息包含 'CCU instruction address check error' 和 fixp_error、fsmId、tslot 等硬件级诊断参数。",
+    "reason": "Ascend 910B 的 AI Core UB（Unified Buffer）容量上限为 192KB。当多队列多缓冲配置刚好用满 UB 容量时（如 3队列×2buffer×32KB=192KB），没有任何安全余量，极易因以下原因导致越界：1) **UB 容量临界风险**：tileLength 设置过大导致 UB 使用量达到上限，任何微小的额外开销（如对齐填充、临时变量）都会导致溢出；2) **对齐违规**：DataCopy 和向量操作要求数据长度满足特定对齐要求（通常为 8 元素或 32 字节），当 lastTileLength 是动态计算的非对齐值时，MTE 指令可能访问超出分配范围的地址；3) **队列位置冲突**：不同用途的队列使用相同的 TPosition 会导致 UB 地址空间重叠。CCU（Core Control Unit）会检测到地址越界并触发 'CCU instruction address check error'。",
+    "fix": "采用 Host-Kernel 联合修复策略：【Host 端修改】1) 降低 tileLength 留出安全余量：将 tileLength 从临界值（如 8192）降低到安全值（如 4096），确保总 UB 使用量不超过 128KB，留出至少 64KB 余量；2) 对 lastTileLength 进行向上对齐处理：`uint32_t alignedLastTileLength = ((lastTileLength + 7) / 8) * 8;` 然后使用对齐后的值设置 tiling 参数。【Kernel 端修改】1) 添加对齐辅助函数：`__aicore__ inline uint32_t AlignTo8(uint32_t v) { return ((v + 7) / 8) * 8; }`；2) DataCopy 使用对齐长度：`DataCopy(dst, src, AlignTo8(this->currentTileLength))`；3) 向量操作（如 Sigmoid、Mul、Add）也使用对齐后的长度参数；4) 确保不同用途的队列使用不同的 TPosition（输入用 VECIN，输出用 VECOUT，临时计算用 VECCALC）。【UB 容量计算公式】：总 UB 使用量 = 队列数 × 缓冲深度 × tileLength × sizeof(数据类型)，应确保该值不超过 128KB（留出 64KB 安全余量）。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "API参数类型严格匹配 (API Parameter Type Strict Matching)",
+    "feature": "编译错误含以下任一特征：1) `error: non-constant-expression cannot be narrowed from type 'int64_t' (aka 'long') to 'int32_t' (aka 'int') in initializer list [-Wc++11-narrowing]`；2) 涉及 AscendC 归约函数调用（如 ReduceMax、ReduceSum、ReduceMean 等）；3) 错误发生在列表初始化场景（如函数参数传递 `{reduceDim}` 或数组初始化）；4) 变量声明为 `int64_t` 类型，但 API 期望 `int32_t` 类型的维度参数。典型场景：在 Compute 函数中声明 `int64_t reduceDim = 0;`，然后调用 `ReduceMax(dstTensor, srcTensor, {reduceDim})` 时触发编译错误。",
+    "reason": "AscendC 归约类函数（ReduceMax、ReduceSum、ReduceMean 等）的维度参数在 API 定义中严格要求为 `int32_t` 类型。C++11 引入的列表初始化（brace-initialization）禁止隐式窄化转换（narrowing conversion），即不允许从更宽的整数类型（如 `int64_t`）隐式转换为更窄的类型（如 `int32_t`），即使实际值在目标类型范围内。当使用 `{reduceDim}` 这种列表初始化语法传递参数时，编译器会严格检查类型匹配，发现 `int64_t` 到 `int32_t` 的窄化转换后直接报错。这是 C++ 语言标准的安全机制，旨在防止潜在的数据截断风险。",
+    "fix": "修改维度参数变量的类型声明，确保与 AscendC API 期望的类型严格匹配。具体步骤：1) 定位到声明维度参数的代码行（如 `int64_t reduceDim = 0;`）；2) 将类型改为 `int32_t`（如 `int32_t reduceDim = 0;`）；3) 如果维度值来源于 `int64_t` 类型（如从 Shape 获取），使用显式类型转换：`int32_t reduceDim = static_cast<int32_t>(shape.GetDim(axis));`，并确保转换安全（值不超过 2^31-1）；4) 检查该变量的所有使用场景，确认 `int32_t` 类型足够（归约维度通常不会超过 int32 范围）。注意：其他使用 `int64_t` 的参数（如元素总数 `featureDim`）如果 API 支持则无需修改，仅针对明确要求 `int32_t` 的维度参数进行调整。",
+    "type": "FIX_LOGIC"
+  },
+  {
+    "title": "代码截断不完整 (Code Truncation Incomplete)",
+    "feature": "编译错误 `Kernel Compilation Error: OpType XXX Kernel File /path/to/xxx.cpp!`，伴随以下任一特征：1) 代码在某行中间被截断，如 `if (tileIdx` 后无后续内容，导致语法不完整；2) 函数被调用但完全未定义（如 ComputeMax、ComputeSum、ComputeNormalize、CopyOut 等核心函数）；3) 函数体不完整，缺少关键操作（如 CopyIn 函数缺少 DataCopy 和 EnQue 调用）；4) Host 端 BUFFER_COUNT 与 Kernel 实际使用的 buffer 数量不匹配；5) 编译日志显示 make 错误但无具体语法错误信息，因为代码根本无法解析。典型场景：AI 生成代码时输出被截断、复制粘贴代码时遗漏部分内容、或代码模板填充不完整。",
+    "reason": "Ascend C Kernel 代码必须是完整的、可编译的 C++ 代码。代码截断会导致：1) 语法结构不完整（如 if 语句缺少条件和代码块），编译器无法解析；2) 函数声明与定义不匹配，链接时找不到符号；3) 流水线各阶段（CopyIn、Compute、CopyOut）缺失，导致数据流断裂；4) Host-Kernel 参数不一致（如 BUFFER_COUNT），导致 UB 容量计算错误。这类问题通常发生在代码生成、复制粘贴或模板填充过程中，需要完整检查代码的结构完整性。",
+    "fix": "【完整性检查清单】1) **语法完整性**：检查所有控制结构（if/for/while）是否有完整的条件和代码块，所有函数是否有完整的签名和函数体；2) **函数定义完整性**：确保所有被调用的函数都有对应的实现，特别是 CopyIn、Compute（可能包含 ComputeMax、ComputeSum、ComputeNormalize 等子函数）、CopyOut 等核心流水线函数；3) **流水线操作完整性**：CopyIn 必须包含 DataCopy + EnQue，Compute 必须包含 DeQue + 计算 + EnQue/FreeTensor，CopyOut 必须包含 DeQue + DataCopy + FreeTensor；4) **Host-Kernel 参数一致性**：BUFFER_COUNT 必须等于 Kernel 中实际使用的队列和缓冲区总数；5) **代码审查**：对于 AI 生成或复制的代码，逐行检查是否有截断痕迹（如行末突然中断、函数体为空、注释提示 TODO 但未实现）。",
+    "type": "FIX_KERNEL"
+  },
+  {
+    "title": "InferShape输出形状设置缺失 (InferShape Output Shape Setting Missing)",
+    "feature": "运行时错误 'EZ3003: No supported Ops kernel and engine are found for [OpName]'，伴随以下任一特征：1) 错误信息明确指出 'optype [OpName]' 无法找到支持的算子内核和引擎；2) 提示检查OPP组件安装或提交issue请求支持该算子类型；3) 错误发生在算子调用阶段而非编译阶段；4) 代码审计发现op_host.cpp中的InferShape函数获取了输出shape指针（如 `gert::Shape* y_shape = context->GetOutputShape(0)`）但未对其进行任何设置操作；5) 算子输出为标量或特定形状，但InferShape中缺少对应的维度设置代码；6) 错误信息包含 'SelectEngine' 或 'BuildModelWithGraphId failed'。",
+    "reason": "Ascend算子注册系统要求InferShape函数必须正确设置所有输出tensor的shape信息。当InferShape函数中获取输出shape指针后未进行任何设置操作时，输出shape处于未定义状态，导致算子编译系统无法生成正确的算子信息库条目。在运行时，算子调度器根据输入输出shape信息匹配已注册的算子实现，由于shape信息缺失或不完整，匹配失败并报告EZ3003错误。对于标量输出（如损失函数的单一数值结果），需要显式设置shape为0维标量或{1}形状。此外，InferShape设置的shape必须与pybind层创建的输出tensor形状保持一致，否则也会导致匹配失败。",
+    "fix": "修复Host端op_host.cpp中的InferShape函数，确保正确设置所有输出tensor的shape：1) 对于标量输出，使用 `y_shape->AppendDim(1)` 设置为{1}形状，或使用 `y_shape->SetDimNum(0)` 设置为0维标量；2) 建议与pybind层输出tensor形状保持一致（如pybind创建{1}形状则InferShape也设置{1}）；3) 对于非标量输出，根据算子语义正确计算并设置各维度大小；4) 修改后执行完整的编译部署流程：`bash build.sh` 编译算子，检查编译日志确认无错误，确保算子包正确部署到OPP安装目录；5) 验证算子名称在op_host.cpp注册、kernel实现、.ini配置文件、pybind调用中完全一致。示例代码：`gert::Shape* y_shape = context->GetOutputShape(0); y_shape->AppendDim(1);`（标量输出）或根据输入shape计算输出shape后逐维设置。",
+    "type": "FIX_API"
+  }
+]
